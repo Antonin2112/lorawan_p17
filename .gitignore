@@ -1,0 +1,9 @@
+.env
+secrets.h
+arduino_secrets.h
+*.key
+*.pem
+*.sql
+*.dump
+__pycache__/
+.vscode/
