@@ -7,3 +7,5 @@ arduino_secrets.h
 *.dump
 __pycache__/
 .vscode/
+*.sql.gz
+backups/
