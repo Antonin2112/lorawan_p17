@@ -9,3 +9,7 @@ __pycache__/
 .vscode/
 *.sql.gz
 backups/
+.pio/
+.vscode/
+secrets.h
+arduino_secrets.h
