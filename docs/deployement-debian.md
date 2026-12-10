@@ -1,8 +1,6 @@
-# deployement-debian
-
 # Deploying the LoRaWAN stack on a Debian VM
 
-Step-by-step tutorial to deploy the private LoRaWAN network server (ChirpStack v4) 
+Step-by-step tutorial to deploy the private LoRaWAN network server (ChirpStack v4).
 
 - **Repository:** [https://github.com/Antonin2112/lorawan_p17](https://github.com/Antonin2112/lorawan_p17)
 
@@ -12,9 +10,9 @@ Step-by-step tutorial to deploy the private LoRaWAN network server (ChirpStack v
 
 | Service | Role |
 | --- | --- |
-| `chirpstack` | Network server, join server and application server (web interface, port 8080) |
+| `nginx` | HTTPS reverse proxy: the only entry point to the web interface (ports 80 and 443) |
+| `chirpstack` | Network server, join server and application server (web interface, port 8080, internal to Docker) |
 | `chirpstack-gateway-bridge` | Translates the gateway's Semtech UDP packets (port 1700) to MQTT |
-| `chirpstack-gateway-bridge-basicstation` | Same role for Basics Station (TCP 3001), prepared but not used |
 | `mosquitto` | MQTT broker between the bridge and ChirpStack |
 | `postgres` | Persistent data: devices, AppKeys, gateways |
 | `redis` | Sessions, deduplication, downlink queue, cache |
@@ -34,13 +32,15 @@ Step-by-step tutorial to deploy the private LoRaWAN network server (ChirpStack v
 | Port | Protocol | Usage | Exposure |
 | --- | --- | --- | --- |
 | 22 | TCP | SSH administration | Trusted network only |
-| 8080 | TCP | ChirpStack web interface | Local network |
+| 443 | TCP | Web interface (HTTPS, through Nginx) | Local network |
+| 80 | TCP | Redirects to HTTPS | Local network |
 | 1700 | UDP | Semtech packet forwarder (gateway to server) | Gateway only |
-| 3001 | TCP | Basics Station | Not used yet |
 | 1883 | TCP | Mosquitto MQTT | Loopback (127.0.0.1) only |
 | 8090 | TCP | REST API | Loopback (127.0.0.1) only |
 
-The school IT department filters these ports: it only has to allow TCP 8080 for the users, UDP 1700 from the gateways and TCP 22 for the administrators, with nothing else inbound.
+ChirpStack itself (port 8080) is **not published**: only Nginx can reach it, through the Docker network.
+
+The school IT department filters these ports: it only has to allow TCP 443 and 80 for the users, UDP 1700 from the gateways and TCP 22 for the administrators, with nothing else inbound.
 
 ---
 
@@ -56,7 +56,7 @@ Install the basic tools:
 
 ```bash
 sudo apt update
-sudo apt install -y git curl ca-certificates gnupg
+sudo apt install -y git curl openssl ca-certificates gnupg
 ```
 
 ### 2.2 Install Docker Engine and Compose
@@ -83,7 +83,6 @@ sudo usermod -aG docker $USER
 ```
 
 > Members of the `docker` group have root-equivalent rights on the machine. Add only administrators.
-> 
 
 Check:
 
@@ -126,14 +125,33 @@ grep -c "=" .env
 
 | File | Content |
 | --- | --- |
-| `docker-compose.yml` | The seven services; ports 1883 and 8090 are bound to `127.0.0.1` |
+| `docker-compose.yml` | The seven services; ports 1883 and 8090 are bound to `127.0.0.1`, ChirpStack's port 8080 is not published |
+| `configuration/nginx/default.conf` | HTTPS on 443, redirection from 80, proxy to `chirpstack:8080` |
+| `certs/` | TLS certificate and key read by Nginx (`server.crt`, `server.key`). **Never committed** |
 | `configuration/chirpstack/chirpstack.toml` | Database access (`$POSTGRES_PASSWORD`), enabled region `eu868`, API secret (`$API_SECRET`) |
 | `configuration/chirpstack/region_eu868.toml` | EU868 channels, MQTT topic prefix `eu868` |
 | `configuration/chirpstack-gateway-bridge/*.toml` | Gateway Bridge configuration (the topic prefix `eu868` must match the region file) |
 
 Only the **EU868** region is enabled. The secrets are written between quotes in the TOML files (`secret="$API_SECRET"`): without quotes the file does not parse.
 
-### 3.4 Start
+### 3.4 TLS certificate
+
+Nginx does not start without `certs/server.crt` and `certs/server.key`, so create them **before** the first start.
+
+| Case | Action |
+| --- | --- |
+| Test (Raspberry Pi, no DNS name) | Self-signed: `./scripts/gen-selfsigned-cert.sh <VM_IP>`. The browser shows a warning (see section 6) |
+| Production | Ask the IT department for a certificate for a DNS name (for example `lorawan.devinci.fr`) and copy it as `certs/server.crt` and `certs/server.key` |
+
+```bash
+chmod +x scripts/gen-selfsigned-cert.sh
+./scripts/gen-selfsigned-cert.sh <VM_IP>
+ls -l certs/
+```
+
+The private key must stay readable by its owner only (`chmod 600 certs/server.key`). It is never committed.
+
+### 3.5 Start
 
 ```bash
 docker compose up -d
@@ -148,9 +166,9 @@ docker compose logs -f chirpstack
 
 The services use the restart policy `unless-stopped`: the stack restarts by itself after a power cut or a reboot of the machine.
 
-### 3.5 First login
+### 3.6 First login
 
-Open `http://<VM_IP>:8080` in a browser.
+Open `https://<VM_IP>` in a browser (a self-signed certificate shows a warning, see section 6).
 
 | Step | Action |
 | --- | --- |
@@ -215,17 +233,36 @@ docker compose ps
 
 Shut down properly before powering off a physical machine: `sudo shutdown now`.
 
+The self-signed certificate is valid 365 days: generate a new one before it expires (the script overwrites `certs/`, then `docker compose restart nginx`).
+
 ---
 
 ## 6. Troubleshooting
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
+| Browser shows "Not secure" and a crossed-out `https` | Self-signed certificate: the traffic is encrypted but the server identity is not verified by a trusted authority | Normal for tests. In production use the certificate from the IT department |
+| `nginx` container restarts, "cannot load certificate" in the logs | `certs/server.crt` or `server.key` missing | Run the script of section 3.4, then `docker compose up -d` |
+| `502 Bad Gateway` | `chirpstack` is not running or still starting | `docker compose ps`, `docker compose logs chirpstack`, wait a few seconds |
 | `chirpstack` container restarts, "TOML parse error" in the logs | Secret not quoted or misspelled in `chirpstack.toml` | Write `secret="$API_SECRET"` and check the variable name |
-| Web interface does not load | Container not running, or port 8080 filtered | `docker compose ps`, `docker compose logs chirpstack`, check with the IT department that the port is open |
+| Web interface does not load | Nginx not running, or ports 443/80 filtered | `docker compose ps`, `docker compose logs nginx`, check with the IT department that the ports are open |
 | Device sends but nothing appears | Wrong DevEUI or AppKey, device not in the application | Compare with the *OTAA keys* tab, read the device *Events* and gateway *LoRaWAN frames* |
 | Join refused after the device rebooted | `DevNonce` already used (device does not store its nonces) | Flush the OTAA nonces of the device in ChirpStack, or store the nonces in the firmware |
 | Payload not decoded | Codec missing or not saved in the device profile | Device profile, Codec, JavaScript functions, Submit |
+
+---
+
+## 7. Security checklist
+
+| Point | Status |
+| --- | --- |
+| Web interface only through HTTPS (Nginx), port 8080 not published | Done |
+| `admin` password changed | To do at first login |
+| `.env`, `certs/` and the backups never committed | Check `.gitignore` |
+| MQTT and REST API on `127.0.0.1` | Done |
+| MQTT authentication (and TLS if the broker is exposed) | Next step |
+| UDP 1700 not authenticated | Allow it only from the gateways at the firewall |
+| Docker bypasses `ufw` for published ports | Publish only what is needed, filter at the network level |
 
 ---
 
@@ -234,7 +271,9 @@ Shut down properly before powering off a physical machine: `sudo shutdown now`.
 | Step | Expected |
 | --- | --- |
 | `docker compose ps` | All services running |
-| Web interface | Reachable, new password in place |
-| Gateway | Online (see the gateway guide) |
+| `https://<VM_IP>` | Login page, `http://` redirects to `https://` |
+| `http://<VM_IP>:8080` from another machine | Connection refused |
+| Web interface | New password in place |
+| Gateway | Online (see `guide-kerlink.md`) |
 | A device created with its keys (see `chirpstack-guide.md`) | `JoinRequest`, `JoinAccept`, then uplinks visible and decoded |
 | Reboot of the machine | The stack and the gateway come back without intervention |
