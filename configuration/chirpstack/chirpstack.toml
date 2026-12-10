@@ -87,3 +87,5 @@
   [integration.mqtt]
     server="tcp://$MQTT_BROKER_HOST:1883/"
     json=true
+    username="chirpstack"
+    password="$MQTT_CHIRPSTACK_PASSWORD"

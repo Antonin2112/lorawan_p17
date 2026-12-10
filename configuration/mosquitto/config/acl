@@ -1,0 +1,9 @@
+user chirpstack
+topic readwrite eu868/#
+topic readwrite application/#
+
+user gateway-bridge
+topic readwrite eu868/gateway/#
+
+user reader
+topic read application/#
