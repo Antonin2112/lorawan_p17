@@ -16,8 +16,6 @@ services:
       - POSTGRESQL_HOST=postgres
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}  
       - API_SECRET=${API_SECRET}
-    ports:
-      - "8080:8080"
 
   chirpstack-gateway-bridge:
     image: chirpstack/chirpstack-gateway-bridge:4
@@ -78,6 +76,18 @@ services:
       - "127.0.0.1:1883:1883"  
     volumes: 
       - ./configuration/mosquitto/config/:/mosquitto/config/
+  
+  nginx:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./configuration/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      - chirpstack
 
 volumes:
   postgresqldata:

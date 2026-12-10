@@ -13,3 +13,4 @@ backups/
 .vscode/
 secrets.h
 arduino_secrets.h
+certs/
