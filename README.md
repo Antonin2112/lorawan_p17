@@ -45,9 +45,8 @@ Sensor (radio) ──► Kerlink (UDP 1700)──► Gateway Bridge (MQTT (auth)
 | Guide | Content |
 |---|---|
 | [`docs/deployment-debian.md`](docs/deployment-debian.md) | Deploy the stack on a Debian VM: requirements, Docker, secrets, certificate, MQTT, backups, update, validation |
-| [`docs/guide-kerlink.md`](docs/guide-kerlink.md) | Connect the Kerlink gateway to the server |
-| [`docs/chirpstack-guide.md`](docs/chirpstack-guide.md) | Use ChirpStack: tenants, gateway, device profile, application, device, downlink, decoder, MQTT, roles |
-| [`docs/security-hardening.md`](docs/security-hardening.md) | Why and how of HTTPS and MQTT authentication, with the problems met |
+| [`docs/guide-kerlink.md`](docs/Kerlkin-Guidee.md) | Connect the Kerlink gateway to the server |
+| [`docs/chirpstack-guide.md`](docs/Chirpstack-Guide.md) | Use ChirpStack: tenants, gateway, device profile, application, device, downlink, decoder, MQTT, roles |
 
 ## Team
 
