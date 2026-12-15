@@ -1,0 +1,14 @@
+services:
+  chirpstack:
+    ports:
+      - "127.0.0.1:8080:8080"
+  chirpstack-gateway-bridge:
+    ports: !override
+      - "127.0.0.1:1700:1700/udp"
+  mosquitto:
+    environment:
+      MQTT_CHIRPSTACK_PASSWORD: ${MQTT_CHIRPSTACK_PASSWORD:?start the lab with scripts/lab.py}
+      MQTT_BRIDGE_PASSWORD: ${MQTT_BRIDGE_PASSWORD:?start the lab with scripts/lab.py}
+      MQTT_READER_PASSWORD: ${MQTT_READER_PASSWORD:?start the lab with scripts/lab.py}
+    volumes:
+      - ./.chirpstack-lab/mosquitto:/mosquitto/config/

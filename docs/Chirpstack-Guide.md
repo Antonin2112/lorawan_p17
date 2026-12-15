@@ -2,7 +2,7 @@
 
 # ChirpStack guide: from a fresh install to the first uplink
 
-Short step-by-step guide to use the ChirpStack v4 web interface of project 17 (tested on v4.20). It assumes the stack is running (see `deployment-debian.md`). The examples use the objects of our proof of concept.
+Short step-by-step guide to use the ChirpStack v4 web interface of project 17 (tested on v4.20). The local lab below starts its own stack. For the physical proof of concept in sections 1–11, start from the running stack described in [the Debian deployment guide](deployment-debian.md).
 
 | Object | Example name |
 | --- | --- |
@@ -10,6 +10,75 @@ Short step-by-step guide to use the ChirpStack v4 web interface of project 17 (t
 | Device profile | `Devinci-Test` |
 | Application | `Home-test` |
 | Device | `heltec-01` |
+
+---
+
+## Local lab without radio hardware
+
+The Python simulator acts as a device and a gateway. It sends LoRaWAN frames to the Gateway Bridge over Semtech UDP. The bridge forwards them through Mosquitto (the MQTT broker) to ChirpStack, which authenticates the device, decodes its sensor payload and schedules commands.
+
+### Start and provision the lab
+
+From the repository root, with Python 3.10+ and Docker Compose v2.24.4+ running:
+
+```bash
+python -m pip install "cryptography>=41"
+python scripts/lab.py start
+```
+
+The launcher creates an isolated Compose project named `p17-chirpstack-lab`. It generates its database password, API secret, MQTT credentials and device AppKey in the Git-ignored `.chirpstack-lab/` directory. It creates a separate Mosquitto password file and reuses the repository's broker configuration and access rules. The web interface, REST API, MQTT and Semtech UDP are exposed on loopback. Keep `.chirpstack-lab/` between runs so it stays in sync with the Docker volumes. Use `python3` if that is the Python command on your machine.
+
+Once the network server and REST API respond, `scripts/provision.py` registers these resources in the **ChirpStack** tenant. Restarting the lab reuses them.
+
+| Resource | Value |
+| --- | --- |
+| Gateway | `virtual-gateway`, Gateway ID `0016c001ff100001` |
+| Device profile | `devinci-node v1 (EU868, 1.0.4, OTAA)`, regional revision `RP002-1.0.3` |
+| Application | `campus-test` |
+| Device | `node-01`, DevEUI `0200000000000017`, Class A with OTAA |
+| Codec | [`codecs/devinci-node-v1.js`](../codecs/devinci-node-v1.js) |
+
+### Check the join and the uplink
+
+1. When the launcher prints `Ready`, open [the local ChirpStack UI](http://127.0.0.1:8080). Sign in with `admin` / `admin` on a fresh lab, or use your current lab password.
+2. Select **ChirpStack → Applications → campus-test → node-01**. Open the **Events** and **LoRaWAN frames** tabs before starting the simulator.
+3. In a separate terminal at the repository root, run `python scripts/lab.py simulate`. The simulator sends an uplink every 20 seconds initially. Add `--count 1` for a single uplink.
+
+The terminal shows `connected`, `join-request`, `joined` and `uplink`. **LoRaWAN frames** shows `JoinRequest`, `JoinAccept`, then `UnconfirmedDataUp`. OTAA is the activation exchange that establishes a session using the device's AppKey. Open an `up` event to read the decoded measurements under `object`. For example, `01083f581004` on FPort `1` decodes to:
+
+```json
+{
+  "format_version": 1,
+  "temperature_c": 21.11,
+  "humidity_pct": 44,
+  "battery_v": 4.1
+}
+```
+
+### Send a command and verify the new interval
+
+1. Keep the simulator running. After it joins, open the device's **Queue**, set **FPort** to `2`, leave **Confirmed** and **Is encrypted** off, and select **JSON**.
+2. Enter `{"interval_s": 120}` and select **Enqueue**. The codec encodes 120 seconds as `0078`. Use whole seconds between 60 and 65,535 for this lab command.
+3. Wait for the next uplink. A Class A device listens for commands in the receive windows after it sends an uplink. Look for `UnconfirmedDataDown` in **LoRaWAN frames**, then check the simulator terminal:
+
+   ```text
+   [dev] downlink FCnt=0 port=2 payload=0078
+   [dev] uplink interval set to 120s by downlink
+   ```
+
+If the simulator rejoins, enqueue the command after the join because this profile clears the device queue on activation. Section 8 covers the physical Heltec LED command and uses FPort `1`.
+
+### Stop or troubleshoot the lab
+
+| Symptom | Check |
+| --- | --- |
+| Docker reports a port conflict | The lab uses TCP `8080`, `8090`, `1883` and UDP `1700`. Stop the local stack that owns the port before retrying |
+| The launcher never prints `Ready` | Run `python scripts/lab.py logs` to check ChirpStack, Gateway Bridge, PostgreSQL and Mosquitto |
+| No `JoinAccept` | Check the bridge and server logs. Keep `.chirpstack-lab/gateway-state.json` so the simulator remembers its last DevNonce, the counter used during activation |
+| Uplink arrives with no `object` | Check FPort `1` and the profile's `devinci-node-v1.js` codec |
+| The downlink stays queued | Wait for the next uplink and check that the simulator is running. Enqueue again after a new join |
+
+Stop the simulator with `Ctrl+C`, then run `python scripts/lab.py stop`. This stops the lab containers and retains their volumes and `.chirpstack-lab/` state.
 
 ---
 

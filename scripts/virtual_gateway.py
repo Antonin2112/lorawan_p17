@@ -1,240 +1,242 @@
 #!/usr/bin/env python3
-"""
-Simulateur de passerelle LoRaWAN et d'équipement OTAA (Semtech UDP Protocol)
-"""
+"""Virtual LoRaWAN gateway + end device, for testing lorawan.devinci.fr with zero radio hardware.
 
+It speaks the Semtech UDP packet-forwarder protocol to the ChirpStack Gateway Bridge
+(UDP 1700) exactly like a real Raspberry Pi + SX1302 gateway would, and plays one
+OTAA end device behind it:
+
+    join-request -> join-accept -> periodic uplinks (devinci-node v1 payload) -> downlinks
+
+ChirpStack cannot tell the difference, so it exercises the whole stack: gateway bridge,
+MQTT, network server, codec, application integrations, dashboards.
+
+    pip install cryptography
+    python3 scripts/virtual_gateway.py \
+        --gateway-eui 0016c001ff100001 \
+        --dev-eui 70b3d57ed0000001 --app-key 000102030405060708090a0b0c0d0e0f
+
+The gateway and device must exist in ChirpStack first (scripts/provision.py does it).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import math
+import os
+import queue
+import random
 import socket
 import struct
-import time
-import json
-import argparse
-import random
 import sys
+import threading
+import time
+from pathlib import Path
 
-try:
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    from cryptography.hazmat.primitives import cmac
-except ImportError:
-    print("La bibliothèque 'cryptography' est requise. Installez-la avec : pip install cryptography")
-    sys.exit(1)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lorawan_crypto as lw  # noqa: E402
 
-
-def aes_128_encrypt(key: bytes, data: bytes) -> bytes:
-    cipher = Cipher(algorithms.AES(key), modes.ECB())
-    encryptor = cipher.encryptor()
-    return encryptor.update(data) + encryptor.finalize()
+PROTOCOL_VERSION = 2
+PUSH_DATA, PUSH_ACK, PULL_DATA, PULL_RESP, PULL_ACK, TX_ACK = 0, 1, 2, 3, 4, 5
+EU868_DEFAULT_CHANNELS = [868.1, 868.3, 868.5]  # join + uplinks stay on these
 
 
-def aes_cmac(key: bytes, data: bytes) -> bytes:
-    c = cmac.CMAC(algorithms.AES(key))
-    c.update(data)
-    return c.finalize()
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
-def lorawan_encrypt_payload(key: bytes, dev_addr: bytes, fcnt: int, is_downlink: bool, payload: bytes) -> bytes:
-    out = bytearray()
-    direction = 1 if is_downlink else 0
-    num_blocks = (len(payload) + 15) // 16
+class SemtechUdpGateway:
+    """Just enough of the packet-forwarder protocol (PROTOCOL.TXT v2)."""
 
-    for i in range(1, num_blocks + 1):
-        ai = struct.pack("<B4sBIIBB", 0x01, b"\x00\x00\x00\x00", direction, int.from_bytes(dev_addr, 'little'), fcnt, 0x00, i)
-        si = aes_128_encrypt(key, ai)
-        block_len = min(16, len(payload) - (i - 1) * 16)
-        for j in range(block_len):
-            out.append(payload[(i - 1) * 16 + j] ^ si[j])
-    return bytes(out)
-
-
-def calculate_mic(key: bytes, msg: bytes, dev_addr: bytes, fcnt: int, is_downlink: bool) -> bytes:
-    direction = 1 if is_downlink else 0
-    b0 = struct.pack("<B4sBIIBB", 0x49, b"\x00\x00\x00\x00", direction, int.from_bytes(dev_addr, 'little'), fcnt, 0x00, len(msg))
-    cmac_res = aes_cmac(key, b0 + msg)
-    return cmac_res[:4]
-
-
-class VirtualGatewayNode:
-    def __init__(self, server_host, server_port, gw_eui_hex, dev_eui_hex, app_key_hex, join_eui_hex="0000000000000000"):
-        self.server_addr = (server_host, server_port)
-        self.gw_eui = bytes.fromhex(gw_eui_hex)
-        self.dev_eui = bytes.fromhex(dev_eui_hex)
-        self.app_key = bytes.fromhex(app_key_hex)
-        self.join_eui = bytes.fromhex(join_eui_hex)
-        
+    def __init__(self, server: str, port: int, gateway_eui: str):
+        self.addr = (server, port)
+        self.eui = bytes.fromhex(gateway_eui)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.settimeout(2.0)
-        
-        self.dev_nonce = random.randint(1, 65535)
-        self.fcnt_up = 0
-        self.dev_addr = None
-        self.nwk_skey = None
-        self.app_skey = None
-        self.interval = 60
+        self.sock.settimeout(1.0)
+        self.downlinks: "queue.Queue[bytes]" = queue.Queue()
+        self.acked = threading.Event()
+        self._stop = threading.Event()
+        self._t0 = time.monotonic()
+        self.rx_count = self.tx_count = 0
 
-    def send_udp_packet(self, identifier, data=b""):
-        token = random.randint(0, 65535)
-        header = struct.pack("!BHB", 0x02, token, identifier)
-        if identifier in (0x00, 0x02):  # PUSH_DATA, PULL_DATA
-            header += self.gw_eui
-        packet = header + data
-        self.sock.sendto(packet, self.server_addr)
-        return token
+    def tmst(self) -> int:
+        return int((time.monotonic() - self._t0) * 1e6) & 0xFFFFFFFF
 
-    def send_gateway_stats(self):
-        import time
-        stat_data = {
-            "stat": {
-                "time": time.strftime("%Y-%m-%d %H:%M:%S GMT", time.gmtime()),
-                "rxnb": self.fcnt_up,
-                "rxok": self.fcnt_up,
-                "rxfw": self.fcnt_up,
-                "ackr": 100.0,
-                "dwnb": 0,
-                "txnb": 0
-            }
-        }
-        json_data = json.dumps(stat_data).encode("utf-8")
-        self.send_udp_packet(0x00, json_data)
+    def _send(self, ident: int, payload: bytes = b"", with_eui: bool = True) -> None:
+        token = random.getrandbits(16)
+        hdr = struct.pack(">BHB", PROTOCOL_VERSION, token, ident)
+        self.sock.sendto(hdr + (self.eui if with_eui else b"") + payload, self.addr)
 
-    def send_pull_data(self):
-        self.send_udp_packet(0x02)
+    def start(self) -> None:
+        threading.Thread(target=self._rx_loop, daemon=True).start()
+        threading.Thread(target=self._keepalive_loop, daemon=True).start()
 
-    def push_lora_frame(self, phy_payload, freq=868.1, sf=7):
-        import base64
-        rxpk = {
-            "rxpk": [{
-                "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "tmst": int(time.time() * 1000000) & 0xFFFFFFFF,
-                "freq": freq,
-                "chan": 0,
-                "rfch": 0,
-                "stat": 1,
-                "modu": "LORA",
-                "datr": f"SF{sf}BW125",
-                "codr": "4/5",
-                "rssi": -45,
-                "lsnr": 9.5,
-                "size": len(phy_payload),
-                "data": base64.b64encode(phy_payload).decode('utf-8')
-            }]
-        }
-        json_data = json.dumps(rxpk).encode('utf-8')
-        self.send_udp_packet(0x00, json_data)
+    def stop(self) -> None:
+        self._stop.set()
 
-    def otaa_join(self):
-        print(f"[*] Envoi de la requête Join-Request (DevEUI: {self.dev_eui.hex().upper()})...")
-        mhdr = b"\x00"
-        payload = mhdr + self.join_eui[::-1] + self.dev_eui[::-1] + struct.pack("<H", self.dev_nonce)
-        mic = aes_cmac(self.app_key, payload)[:4]
-        phy_payload = payload + mic
+    def _keepalive_loop(self) -> None:
+        n = 0
+        while not self._stop.is_set():
+            self._send(PULL_DATA)  # opens the downlink path through NAT / firewalls
+            if n % 3 == 0:
+                self.push_stat()
+            n += 1
+            self._stop.wait(10)
 
-        self.push_lora_frame(phy_payload)
-        
-        start_time = time.time()
-        while time.time() - start_time < 10:
-            self.send_pull_data()
+    def _rx_loop(self) -> None:
+        while not self._stop.is_set():
             try:
-                data, _ = self.sock.recvfrom(2048)
-                if len(data) > 4 and data[3] == 0x03:  # PULL_RESP
-                    import base64
-                    payload_json = json.loads(data[4:].decode('utf-8'))
-                    if "txpk" in payload_json:
-                        raw_rx = base64.b64decode(payload_json["txpk"]["data"])
-                        self.parse_join_accept(raw_rx)
-                        print("[+] Join-Accept reçu ! Clés NwkSKey et AppSKey dérivées.")
-                        return True
+                data, _ = self.sock.recvfrom(4096)
             except socket.timeout:
                 continue
-        print("[-] Échec du Join-Accept. Vérifiez que la passerelle et le DevEUI/AppKey sont configurés dans ChirpStack.")
-        return False
+            except OSError as e:  # e.g. ICMP port unreachable: bridge not running
+                log(f"[gw] socket error: {e}")
+                time.sleep(1)
+                continue
+            if len(data) < 4:
+                continue
+            ident = data[3]
+            if ident in (PUSH_ACK, PULL_ACK):
+                self.acked.set()
+            elif ident == PULL_RESP:
+                txpk = json.loads(data[4:])["txpk"]
+                phy = base64.b64decode(txpk["data"])
+                self.tx_count += 1
+                # Tell the server the packet was accepted for transmission.
+                hdr = struct.pack(">BHB", PROTOCOL_VERSION, struct.unpack(">H", data[1:3])[0], TX_ACK)
+                self.sock.sendto(hdr + self.eui + json.dumps({"txpk_ack": {"error": "NONE"}}).encode(), self.addr)
+                self.downlinks.put(phy)
 
-    def parse_join_accept(self, raw_data):
-        decrypted = aes_128_encrypt(self.app_key, raw_data[1:])
-        ja_data = raw_data[:1] + decrypted
-        
-        join_nonce = ja_data[1:4]
-        net_id = ja_data[4:7]
-        self.dev_addr = ja_data[7:11]
-        
-        dev_nonce_bytes = struct.pack("<H", self.dev_nonce)
-        
-        b_nwk = b"\x01" + join_nonce + net_id + dev_nonce_bytes + b"\x00" * 7
-        b_app = b"\x02" + join_nonce + net_id + dev_nonce_bytes + b"\x00" * 7
-        
-        self.nwk_skey = aes_128_encrypt(self.app_key, b_nwk)
-        self.app_skey = aes_128_encrypt(self.app_key, b_app)
+    def push_stat(self) -> None:
+        stat = {
+            "time": time.strftime("%Y-%m-%d %H:%M:%S GMT", time.gmtime()),
+            "rxnb": self.rx_count, "rxok": self.rx_count, "rxfw": self.rx_count,
+            "ackr": 100.0, "dwnb": self.tx_count, "txnb": self.tx_count,
+        }
+        self._send(PUSH_DATA, json.dumps({"stat": stat}).encode())
 
-    def send_sensor_uplink(self, temp_c=21.5, hum_pct=45.0, bat_v=4.1):
-        if not self.dev_addr or not self.app_skey:
-            return
+    def push_uplink(self, phy: bytes, rssi: int, snr: float) -> None:
+        self.rx_count += 1
+        rxpk = {
+            "tmst": self.tmst(), "chan": 0, "rfch": 0,
+            "freq": random.choice(EU868_DEFAULT_CHANNELS),
+            "stat": 1, "modu": "LORA", "datr": "SF7BW125", "codr": "4/5",
+            "rssi": rssi, "lsnr": snr, "size": len(phy),
+            "data": base64.b64encode(phy).decode(),
+        }
+        self._send(PUSH_DATA, json.dumps({"rxpk": [rxpk]}).encode())
 
-        version = 0x01
-        temp_raw = int(temp_c * 100)
-        hum_raw = int(hum_pct / 0.5) & 0xFF
-        bat_raw = int(bat_v * 1000) & 0xFFFF
-        
-        app_payload = struct.pack(">BhBH", version, temp_raw, hum_raw, bat_raw)
-        encrypted_payload = lorawan_encrypt_payload(self.app_skey, self.dev_addr, self.fcnt_up, False, app_payload)
+    def wait_downlink(self, timeout: float) -> bytes | None:
+        try:
+            return self.downlinks.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
-        mhdr = b"\x40"
-        fctrl = b"\x80"
-        fcnt_bytes = struct.pack("<H", self.fcnt_up)
-        fport = b"\x01"
-        
-        mac_header = mhdr + self.dev_addr + fctrl + fcnt_bytes + fport
-        msg_to_sign = mac_header + encrypted_payload
-        
-        mic = calculate_mic(self.nwk_skey, msg_to_sign, self.dev_addr, self.fcnt_up, False)
-        phy_payload = msg_to_sign + mic
 
-        print(f"[*] Uplink #{self.fcnt_up} -> Temp: {temp_c}°C | Hum: {hum_pct}% | Batterie: {bat_v}V")
-        self.push_lora_frame(phy_payload)
-        self.fcnt_up += 1
+def load_state(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
-    def run(self):
-        if not self.otaa_join():
-            return
-        
-        last_pull = 0
-        last_uplink = 0
 
-        while True:
-            now = time.time()
-            if now - last_pull > 10:
-                self.send_pull_data()
-                self.send_gateway_stats()
-                last_pull = now
+def fake_sensor(t: float) -> bytes:
+    """devinci-node v1 payload (see codecs/devinci-node-v1.js)."""
+    temp = 21.0 + 2.5 * math.sin(t / 600) + random.uniform(-0.2, 0.2)
+    rh = 45 + random.uniform(-3, 3)
+    batt_mv = 4100 - int((t / 3600) * 5)
+    return struct.pack(">BhBH", 0x01, int(round(temp * 100)), int(round(rh * 2)), max(batt_mv, 3000))
 
-            if now - last_uplink > self.interval:
-                temp = round(21.0 + random.uniform(-0.5, 0.5), 2)
-                hum = round(45.0 + random.uniform(-2.0, 2.0), 1)
-                bat = round(4.1 - (self.fcnt_up * 0.001), 3)
-                self.send_sensor_uplink(temp, hum, bat)
-                last_uplink = now
 
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--server", default=os.getenv("GW_SERVER", "127.0.0.1"), help="gateway bridge host")
+    p.add_argument("--port", type=int, default=1700)
+    p.add_argument("--gateway-eui", default=os.getenv("GATEWAY_EUI", "0016c001ff100001"))
+    p.add_argument("--dev-eui", default=os.getenv("DEV_EUI"), required=os.getenv("DEV_EUI") is None)
+    p.add_argument("--join-eui", default=os.getenv("JOIN_EUI", "0000000000000000"))
+    p.add_argument("--app-key", default=os.getenv("APP_KEY"), required=os.getenv("APP_KEY") is None,
+                   help="LoRaWAN 1.0.x AppKey (hex)")
+    p.add_argument("--interval", type=float, default=60, help="seconds between uplinks")
+    p.add_argument("--count", type=int, default=0, help="uplinks to send (0 = forever)")
+    p.add_argument("--confirmed", action="store_true", help="send confirmed uplinks")
+    p.add_argument("--state-file", type=Path, default=Path(".virtual_gateway_state.json"),
+                   help="remembers the last DevNonce (ChirpStack rejects re-used DevNonces)")
+    a = p.parse_args()
+
+    a.gateway_eui = a.gateway_eui.replace("-", "")
+    a.dev_eui = a.dev_eui.replace("-", "")
+    a.app_key = a.app_key.replace("-", "")
+    app_key = bytes.fromhex(a.app_key)
+    gw = SemtechUdpGateway(a.server, a.port, a.gateway_eui)
+    gw.start()
+    if not gw.acked.wait(5):
+        log(f"[gw] no PULL_ACK from {a.server}:{a.port} - is chirpstack-gateway-bridge running?")
+        return 1
+    log(f"[gw] {a.gateway_eui} connected to {a.server}:{a.port}")
+
+    # ---- OTAA join
+    state = load_state(a.state_file)
+    dev_state = state.setdefault(a.dev_eui.lower(), {})
+    session = None
+    for attempt in range(1, 6):
+        dev_nonce = dev_state.get("dev_nonce", -1) + 1
+        dev_state["dev_nonce"] = dev_nonce
+        a.state_file.write_text(json.dumps(state, indent=2))  # persist before sending
+        log(f"[dev] join-request #{attempt} DevEUI={a.dev_eui} DevNonce={dev_nonce}")
+        gw.push_uplink(lw.build_join_request(a.join_eui, a.dev_eui, dev_nonce, app_key), -60, 9.5)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            phy = gw.wait_downlink(deadline - time.monotonic())
+            if phy is None:
+                break
             try:
-                data, _ = self.sock.recvfrom(2048)
-                if len(data) > 4 and data[3] == 0x03:
-                    print("[+] Downlink reçu de ChirpStack !")
-            except socket.timeout:
-                pass
-            time.sleep(0.5)
+                session = lw.parse_join_accept(phy, app_key, dev_nonce)
+                break
+            except ValueError as e:
+                log(f"[dev] ignored downlink: {e}")
+        if session:
+            break
+        log("[dev] no join-accept - check the device exists, keys match, and the gateway is registered")
+    if not session:
+        return 2
+    log(f"[dev] joined, DevAddr={session.dev_addr:08x}")
+
+    # ---- uplink loop
+    t_start, sent, pending_ack, interval = time.monotonic(), 0, False, a.interval
+    while a.count == 0 or sent < a.count:
+        payload = fake_sensor(time.monotonic() - t_start)
+        phy = lw.build_uplink(session, 1, payload, confirmed=a.confirmed, ack=pending_ack)
+        pending_ack = False
+        gw.push_uplink(phy, rssi=random.randint(-110, -70), snr=round(random.uniform(-5, 10), 1))
+        log(f"[dev] uplink FCnt={session.f_cnt_up} fPort=1 payload={payload.hex()}")
+        session.f_cnt_up += 1
+        sent += 1
+
+        # RX1/RX2 window: the bridge forwards downlinks almost immediately.
+        deadline = time.monotonic() + session.rx_delay + 2
+        while (phy := gw.wait_downlink(max(0.0, deadline - time.monotonic()))) is not None:
+            try:
+                dl = lw.parse_downlink(session, phy)
+            except ValueError as e:
+                log(f"[dev] ignored downlink: {e}")
+                continue
+            log(f"[dev] downlink FCnt={dl.f_cnt} port={dl.f_port} payload={dl.payload.hex() or '-'}"
+                f"{' FOpts=' + dl.f_opts.hex() if dl.f_opts else ''}{' (ACK)' if dl.ack else ''}")
+            pending_ack = dl.confirmed
+            if dl.f_port == 2 and len(dl.payload) == 2:
+                interval = max(60, struct.unpack(">H", dl.payload)[0])
+                log(f"[dev] uplink interval set to {interval}s by downlink")
+
+        if a.count == 0 or sent < a.count:
+            time.sleep(max(0.0, interval - (session.rx_delay + 2)))
+
+    gw.stop()
+    return 0
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Simulateur LoRaWAN ChirpStack v4")
-    parser.add_argument("--server", default="127.0.0.1", help="Adresse IP du Gateway Bridge")
-    parser.add_argument("--port", type=int, default=1700, help="Port UDP (1700)")
-    parser.add_argument("--gateway-eui", default="0016c001ff100001", help="Gateway EUI Hex (64 bits)")
-    parser.add_argument("--dev-eui", required=True, help="DevEUI Hex (64 bits)")
-    parser.add_argument("--app-key", required=True, help="AppKey Hex (128 bits)")
-    
-    args = parser.parse_args()
-    
-    node = VirtualGatewayNode(
-        args.server, 
-        args.port, 
-        args.gateway_eui.replace("-", ""), 
-        args.dev_eui.replace("-", ""), 
-        args.app_key.replace("-", "")
-    )
-    node.run()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)
